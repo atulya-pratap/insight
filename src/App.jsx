@@ -45,6 +45,13 @@ const fmtRelative = (iso) => {
   return `${Math.floor(diffSec / 86400)}d ago`;
 };
 
+const VIBE_META = {
+  heart: { emoji: '💙', label: 'Heart' },
+  sparkle: { emoji: '✨', label: 'Sparkle' },
+  rocket: { emoji: '🚀', label: 'Rocket' },
+  noodle: { emoji: '🍜', label: 'Maggi' },
+};
+
 function Avatar({ student, size = 34 }) {
   const [bad, setBad] = useState(false);
   const url = !bad ? getPhotoUrl(student) : null;
@@ -78,6 +85,9 @@ export default function App() {
   const [events, setEvents] = useState([]);
   const [confessions, setConfessions] = useState([]);
   const [submissions, setSubmissions] = useState([]);
+  const [profileLikes, setProfileLikes] = useState([]);
+  const [profileVibes, setProfileVibes] = useState([]);
+  const [nicknames, setNicknames] = useState([]);
   const [loadingData, setLoadingData] = useState(false);
   const [dataError, setDataError] = useState('');
   const [lastSynced, setLastSynced] = useState(null);
@@ -93,6 +103,18 @@ export default function App() {
   const [eventTypeFilter, setEventTypeFilter] = useState('all');
   const [selectedStudentId, setSelectedStudentId] = useState(null);
   const [expandedEventId, setExpandedEventId] = useState(null);
+
+  // Likes & Vibes Tab Filters
+  const [lvSubTab, setLvSubTab] = useState('likes'); // 'likes' | 'vibes'
+  const [likeActorFilter, setLikeActorFilter] = useState('all');
+  const [likeTargetFilter, setLikeTargetFilter] = useState('all');
+  const [mutualLikesOnly, setMutualLikesOnly] = useState(false);
+  const [vibeSenderFilter, setVibeSenderFilter] = useState('all');
+  const [vibeRecipientFilter, setVibeRecipientFilter] = useState('all');
+  const [vibeTypeFilter, setVibeTypeFilter] = useState('all');
+
+  // Nicknames Tab Filter
+  const [nickSearch, setNickSearch] = useState('');
 
   // Supabase Auth session listener
   useEffect(() => {
@@ -133,9 +155,33 @@ export default function App() {
     setEvents([]);
     setConfessions([]);
     setSubmissions([]);
+    setProfileLikes([]);
+    setProfileVibes([]);
+    setNicknames([]);
   };
 
-  // Fetch all tables (paginating user_activity past 1,000 rows if needed)
+  // Paginated fetch helper so tables with >1,000 rows load completely
+  const fetchPaginated = useCallback(async (table, selectCols, orderCol = 'created_at', maxRows = 10000) => {
+    let rows = [];
+    let from = 0;
+    const step = 1000;
+    while (from < maxRows) {
+      const { data, error } = await supabase
+        .from(table)
+        .select(selectCols)
+        .order(orderCol, { ascending: false })
+        .range(from, from + step - 1);
+
+      if (error) throw error;
+      if (!data || data.length === 0) break;
+      rows = rows.concat(data);
+      if (data.length < step) break;
+      from += step;
+    }
+    return rows;
+  }, []);
+
+  // Fetch all tables
   const loadAllInsights = useCallback(async () => {
     if (!session) return;
     setLoadingData(true);
@@ -156,36 +202,28 @@ export default function App() {
       if (!confRes.error) setConfessions(confRes.data || []);
       if (!subRes.error) setSubmissions(subRes.data || []);
 
-      // Fetch up to 10,000 activity rows in batches of 1,000
-      let allActivity = [];
-      let from = 0;
-      const step = 1000;
-      while (from < 10000) {
-        const { data, error } = await supabase
-          .from('user_activity')
-          .select('*')
-          .order('created_at', { ascending: false })
-          .range(from, from + step - 1);
-
-        if (error) throw error;
-        if (!data || data.length === 0) break;
-        allActivity = allActivity.concat(data);
-        if (data.length < step) break;
-        from += step;
-      }
+      const [allActivity, allLikes, allVibes, allNicknames] = await Promise.all([
+        fetchPaginated('user_activity', '*', 'created_at', 10000),
+        fetchPaginated('profile_likes', 'id, target_student_id, liker_student_id, created_at', 'created_at', 10000).catch(() => []),
+        fetchPaginated('profile_vibes', 'id, target_student_id, sender_student_id, vibe_key, created_at', 'created_at', 20000).catch(() => []),
+        fetchPaginated('nicknames', 'id, target_student_id, author_student_id, nickname, created_at', 'created_at', 5000).catch(() => []),
+      ]);
 
       setEvents(allActivity);
+      setProfileLikes(allLikes);
+      setProfileVibes(allVibes);
+      setNicknames(allNicknames);
       setLastSynced(new Date().toISOString());
     } catch (err) {
       console.error('Insights fetch error:', err);
       setDataError(
         err?.message ||
-          'Failed to fetch analytics. Ensure Step 1 SQL grants SELECT to authenticated.'
+          'Failed to fetch analytics. Ensure Supabase SQL grants SELECT to authenticated.'
       );
     } finally {
       setLoadingData(false);
     }
-  }, [session]);
+  }, [session, fetchPaginated]);
 
   useEffect(() => {
     if (session) loadAllInsights();
@@ -210,18 +248,43 @@ export default function App() {
     return map;
   }, [events]);
 
-  // Filter events by selected timeframe
-  const filteredEvents = useMemo(() => {
-    if (range === 'all') return events;
-    const now = Date.now();
-    const cutoffMs =
-      range === '24h'
-        ? 24 * 3600 * 1000
-        : range === '7d'
-          ? 7 * 24 * 3600 * 1000
-          : 30 * 24 * 3600 * 1000;
-    return events.filter((ev) => now - new Date(ev.created_at).getTime() <= cutoffMs);
-  }, [events, range]);
+  // Timeframe cutoff helper
+  const isWithinRange = useCallback(
+    (iso) => {
+      if (range === 'all') return true;
+      if (!iso) return false;
+      const now = Date.now();
+      const cutoffMs =
+        range === '24h'
+          ? 24 * 3600 * 1000
+          : range === '7d'
+            ? 7 * 24 * 3600 * 1000
+            : 30 * 24 * 3600 * 1000;
+      return now - new Date(iso).getTime() <= cutoffMs;
+    },
+    [range]
+  );
+
+  // Filter datasets by selected timeframe
+  const filteredEvents = useMemo(
+    () => events.filter((ev) => isWithinRange(ev.created_at)),
+    [events, isWithinRange]
+  );
+
+  const filteredLikes = useMemo(
+    () => profileLikes.filter((row) => isWithinRange(row.created_at)),
+    [profileLikes, isWithinRange]
+  );
+
+  const filteredVibes = useMemo(
+    () => profileVibes.filter((row) => isWithinRange(row.created_at)),
+    [profileVibes, isWithinRange]
+  );
+
+  const filteredNicknames = useMemo(
+    () => nicknames.filter((row) => isWithinRange(row.created_at)),
+    [nicknames, isWithinRange]
+  );
 
   // Helper to resolve effective viewer (direct viewer_id or stitched device_id)
   const resolveViewer = useCallback(
@@ -259,7 +322,7 @@ export default function App() {
     [studentMap, deviceToStudentMap, stitchDevices]
   );
 
-  // Core computed analytics
+  // Core computed analytics (Views, Likes, Vibes, Nicknames, Trends)
   const analytics = useMemo(() => {
     const profileViews = filteredEvents.filter((e) => e.event_type === 'profile_view');
     const profileDwells = filteredEvents.filter((e) => e.event_type === 'profile_dwell');
@@ -289,7 +352,13 @@ export default function App() {
     );
     const avgDwellSec = profileDwells.length ? Math.round(totalDwellSec / profileDwells.length) : 0;
 
-    // 1. Per-profile stats (all students initialized even if 0 views)
+    // Global vibe breakdown
+    const globalVibeCounts = { heart: 0, sparkle: 0, rocket: 0, noodle: 0 };
+    filteredVibes.forEach((v) => {
+      if (v.vibe_key in globalVibeCounts) globalVibeCounts[v.vibe_key] += 1;
+    });
+
+    // 1. Per-profile stats (Views + Likes + Vibes + Nicknames)
     const profileStatsMap = new Map();
     students.forEach((s) => {
       profileStatsMap.set(String(s.id), {
@@ -302,6 +371,10 @@ export default function App() {
         dwellCount: 0,
         lastViewedAt: null,
         viewerCounts: new Map(),
+        likesCount: 0,
+        vibeCounts: { heart: 0, sparkle: 0, rocket: 0, noodle: 0 },
+        totalVibesCount: 0,
+        nicknamesCount: 0,
       });
     });
 
@@ -336,6 +409,28 @@ export default function App() {
       entry.dwellCount += 1;
     });
 
+    filteredLikes.forEach((like) => {
+      const tid = String(like.target_student_id);
+      if (!profileStatsMap.has(tid)) return;
+      profileStatsMap.get(tid).likesCount += 1;
+    });
+
+    filteredVibes.forEach((vibe) => {
+      const tid = String(vibe.target_student_id);
+      if (!profileStatsMap.has(tid)) return;
+      const entry = profileStatsMap.get(tid);
+      if (vibe.vibe_key in entry.vibeCounts) {
+        entry.vibeCounts[vibe.vibe_key] += 1;
+      }
+      entry.totalVibesCount += 1;
+    });
+
+    filteredNicknames.forEach((nick) => {
+      const tid = String(nick.target_student_id);
+      if (!profileStatsMap.has(tid)) return;
+      profileStatsMap.get(tid).nicknamesCount += 1;
+    });
+
     const profileLeaderboard = Array.from(profileStatsMap.values())
       .map((item) => {
         const admirers = Array.from(item.viewerCounts.values()).sort((a, b) => b.count - a.count);
@@ -347,9 +442,83 @@ export default function App() {
           admirers,
         };
       })
-      .sort((a, b) => b.totalViews - a.totalViews || b.totalDwellSec - a.totalDwellSec);
+      .sort(
+        (a, b) =>
+          b.totalViews - a.totalViews ||
+          b.likesCount - a.likesCount ||
+          b.totalVibesCount - a.totalVibesCount
+      );
 
-    // 2. Who watched whose profile (Viewer -> Target pairs)
+    // 2. Who liked whom (with mutual detection)
+    const likeEdgeSet = new Set(
+      filteredLikes.map((l) => `${String(l.liker_student_id)}->${String(l.target_student_id)}`)
+    );
+
+    const likePairs = filteredLikes
+      .map((l) => {
+        const likerId = String(l.liker_student_id);
+        const targetId = String(l.target_student_id);
+        const liker = studentMap.get(likerId) || null;
+        const target = studentMap.get(targetId) || null;
+        return {
+          id: l.id,
+          likerId,
+          liker,
+          likerName: liker?.name || `ID #${likerId}`,
+          targetId,
+          target,
+          targetName: target?.name || `ID #${targetId}`,
+          isMutual: likeEdgeSet.has(`${targetId}->${likerId}`),
+          createdAt: l.created_at,
+        };
+      })
+      .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+
+    // 3. Who sent which vibes to whom & how much (grouped by sender -> recipient)
+    const vibePairMap = new Map();
+    filteredVibes.forEach((v) => {
+      const senderId =
+        v.sender_student_id !== null && v.sender_student_id !== undefined && String(v.sender_student_id) !== ''
+          ? String(v.sender_student_id)
+          : 'guest';
+      const targetId = String(v.target_student_id);
+      const key = `${senderId}->${targetId}`;
+
+      const sender = senderId !== 'guest' ? studentMap.get(senderId) || null : null;
+      const target = studentMap.get(targetId) || null;
+
+      const cur = vibePairMap.get(key) || {
+        key,
+        senderId,
+        sender,
+        senderName:
+          senderId === 'guest'
+            ? 'Guest / Not Logged In'
+            : sender?.name || `ID #${senderId}`,
+        targetId,
+        target,
+        targetName: target?.name || `ID #${targetId}`,
+        counts: { heart: 0, sparkle: 0, rocket: 0, noodle: 0 },
+        total: 0,
+        lastSentAt: null,
+      };
+
+      if (v.vibe_key in cur.counts) {
+        cur.counts[v.vibe_key] += 1;
+      }
+      cur.total += 1;
+      if (!cur.lastSentAt || new Date(v.created_at) > new Date(cur.lastSentAt)) {
+        cur.lastSentAt = v.created_at;
+      }
+
+      vibePairMap.set(key, cur);
+    });
+
+    const vibePairs = Array.from(vibePairMap.values()).sort(
+      (a, b) => b.total - a.total || new Date(b.lastSentAt) - new Date(a.lastSentAt)
+    );
+
+    // 4. Who watched whose profile (Viewer -> Target pairs)
     const pairMap = new Map();
     const directedLookup = new Set();
 
@@ -402,7 +571,7 @@ export default function App() {
       }))
       .sort((a, b) => b.views - a.views || new Date(b.lastViewedAt) - new Date(a.lastViewedAt));
 
-    // 3. Most active viewers (who browses the site most)
+    // 5. Most active viewers
     const activeUserMap = new Map();
     filteredEvents.forEach((ev) => {
       const viewer = resolveViewer(ev);
@@ -437,7 +606,7 @@ export default function App() {
       .map((u) => ({ ...u, uniqueProfileCount: u.uniqueProfiles.size }))
       .sort((a, b) => b.profilesViewed - a.profilesViewed || b.totalEvents - a.totalEvents);
 
-    // 4. Hourly & Daily distributions
+    // 6. Hourly & Daily distributions
     const hourly = Array.from({ length: 24 }, (_, h) => ({ hour: h, count: 0 }));
     const dailyMap = new Map();
     filteredEvents.forEach((ev) => {
@@ -453,7 +622,7 @@ export default function App() {
       .slice(-14)
       .map(([date, count]) => ({ date, count }));
 
-    // 5. Navigation sources, devices & themes
+    // 7. Navigation sources, devices & themes
     const sourceCounts = new Map();
     profileViews.forEach((ev) => {
       const src = ev?.meta?.source || 'unknown';
@@ -474,7 +643,7 @@ export default function App() {
         if (th && th in themeCounts) themeCounts[th] += 1;
       });
 
-    // 6. Search queries aggregated
+    // 8. Search queries aggregated
     const searchMap = new Map();
     searches.forEach((ev) => {
       const q = clean(ev?.meta?.query).toLowerCase();
@@ -499,7 +668,7 @@ export default function App() {
       .map((s) => ({ ...s, searchersList: Array.from(s.searchers) }))
       .sort((a, b) => b.count - a.count);
 
-    // 7. Content engagement aggregated
+    // 9. Content engagement aggregated
     const contentMap = new Map();
     [...storyReads, ...photoViews, ...creativeReads].forEach((ev) => {
       const title = ev?.meta?.title || ev?.meta?.caption || `Item #${ev?.meta?.item_id || '?'}`;
@@ -526,7 +695,10 @@ export default function App() {
       loginSuccessCount: loginsSuccess.length,
       loginFailedCount: loginsFailed.length,
       lockedAttemptCount: lockedAttempts.length,
+      globalVibeCounts,
       profileLeaderboard,
+      likePairs,
+      vibePairs,
       watchPairs,
       mostActiveStudents,
       hourly,
@@ -539,7 +711,15 @@ export default function App() {
       loginsFailed,
       loginsSuccess,
     };
-  }, [filteredEvents, students, studentMap, resolveViewer]);
+  }, [
+    filteredEvents,
+    filteredLikes,
+    filteredVibes,
+    filteredNicknames,
+    students,
+    studentMap,
+    resolveViewer,
+  ]);
 
   // Filtered Profile Leaderboard
   const visibleProfiles = useMemo(() => {
@@ -563,27 +743,106 @@ export default function App() {
     });
   }, [analytics.watchPairs, mutualOnly, viewerFilter, targetFilter]);
 
+  // Filtered Like pairs
+  const visibleLikePairs = useMemo(() => {
+    return analytics.likePairs.filter((p) => {
+      if (mutualLikesOnly && !p.isMutual) return false;
+      if (likeActorFilter !== 'all' && p.likerId !== likeActorFilter) return false;
+      if (likeTargetFilter !== 'all' && p.targetId !== likeTargetFilter) return false;
+      return true;
+    });
+  }, [analytics.likePairs, mutualLikesOnly, likeActorFilter, likeTargetFilter]);
+
+  // Filtered Vibe pairs
+  const visibleVibePairs = useMemo(() => {
+    return analytics.vibePairs.filter((p) => {
+      if (vibeSenderFilter !== 'all' && p.senderId !== vibeSenderFilter) return false;
+      if (vibeRecipientFilter !== 'all' && p.targetId !== vibeRecipientFilter) return false;
+      if (vibeTypeFilter !== 'all' && (p.counts[vibeTypeFilter] || 0) === 0) return false;
+      return true;
+    });
+  }, [analytics.vibePairs, vibeSenderFilter, vibeRecipientFilter, vibeTypeFilter]);
+
+  // Resolved & filtered Nicknames
+  const visibleNicknames = useMemo(() => {
+    const q = nickSearch.trim().toLowerCase();
+    return filteredNicknames
+      .map((n) => {
+        const target = studentMap.get(String(n.target_student_id)) || null;
+        const author = studentMap.get(String(n.author_student_id)) || null;
+        return {
+          ...n,
+          target,
+          targetName: target?.name || `ID #${n.target_student_id}`,
+          author,
+          authorName: author?.name || `ID #${n.author_student_id}`,
+        };
+      })
+      .filter((n) => {
+        if (!q) return true;
+        return [n.nickname, n.targetName, n.authorName].some((v) =>
+          clean(v).toLowerCase().includes(q)
+        );
+      });
+  }, [filteredNicknames, studentMap, nickSearch]);
+
   // Selected student dossier data
   const selectedDossier = useMemo(() => {
     if (!selectedStudentId) return null;
-    const entry = analytics.profileLeaderboard.find(
-      (p) => String(p.student.id) === String(selectedStudentId)
-    );
+    const sid = String(selectedStudentId);
+    const entry = analytics.profileLeaderboard.find((p) => String(p.student.id) === sid);
     if (!entry) return null;
-    const watchedOthers = analytics.watchPairs.filter(
-      (p) => p.viewer.id === String(selectedStudentId)
-    );
-    const studentConfessions = confessions.filter(
-      (c) => String(c.student_id) === String(selectedStudentId)
-    );
-    return { ...entry, watchedOthers, studentConfessions };
-  }, [selectedStudentId, analytics, confessions]);
+
+    const watchedOthers = analytics.watchPairs.filter((p) => p.viewer.id === sid);
+    const likedBy = analytics.likePairs.filter((p) => p.targetId === sid);
+    const likedOthers = analytics.likePairs.filter((p) => p.likerId === sid);
+    const vibesReceived = analytics.vibePairs.filter((p) => p.targetId === sid);
+    const vibesSent = analytics.vibePairs.filter((p) => p.senderId === sid);
+
+    const nicknamesReceived = filteredNicknames
+      .filter((n) => String(n.target_student_id) === sid)
+      .map((n) => ({
+        ...n,
+        author: studentMap.get(String(n.author_student_id)) || null,
+        authorName: studentMap.get(String(n.author_student_id))?.name || `ID #${n.author_student_id}`,
+      }));
+
+    const nicknamesGiven = filteredNicknames
+      .filter((n) => String(n.author_student_id) === sid)
+      .map((n) => ({
+        ...n,
+        target: studentMap.get(String(n.target_student_id)) || null,
+        targetName: studentMap.get(String(n.target_student_id))?.name || `ID #${n.target_student_id}`,
+      }));
+
+    const studentConfessions = confessions.filter((c) => String(c.student_id) === sid);
+
+    return {
+      ...entry,
+      watchedOthers,
+      likedBy,
+      likedOthers,
+      vibesReceived,
+      vibesSent,
+      nicknamesReceived,
+      nicknamesGiven,
+      studentConfessions,
+    };
+  }, [selectedStudentId, analytics, filteredNicknames, confessions, studentMap]);
 
   const handleDeleteConfession = async (id) => {
     if (!window.confirm('Delete this confession permanently from Supabase?')) return;
     const { error } = await supabase.from('confessions').delete().eq('id', id);
     if (!error) {
       setConfessions((prev) => prev.filter((c) => c.id !== id));
+    }
+  };
+
+  const handleDeleteNickname = async (id) => {
+    if (!window.confirm('Remove this nickname permanently from Supabase?')) return;
+    const { error } = await supabase.from('nicknames').delete().eq('id', id);
+    if (!error) {
+      setNicknames((prev) => prev.filter((n) => n.id !== id));
     }
   };
 
@@ -594,6 +853,9 @@ export default function App() {
       summary: {
         total_events: analytics.totalEvents,
         profile_views: analytics.profileViewCount,
+        total_likes: filteredLikes.length,
+        total_vibes: filteredVibes.length,
+        total_nicknames: filteredNicknames.length,
         unique_devices: analytics.uniqueDeviceCount,
         active_students: analytics.activeStudentCount,
       },
@@ -603,8 +865,32 @@ export default function App() {
         house: p.student.house,
         total_views: p.totalViews,
         unique_viewers: p.uniqueViewerCount,
+        likes: p.likesCount,
+        vibes: p.vibeCounts,
+        total_vibes: p.totalVibesCount,
+        nicknames: p.nicknamesCount,
         avg_dwell_sec: p.avgDwellSec,
         top_admirer: p.topAdmirer?.viewer?.name || null,
+      })),
+      who_liked_whom: analytics.likePairs.map((l) => ({
+        liker: l.likerName,
+        target: l.targetName,
+        mutual: l.isMutual,
+        created_at: l.createdAt,
+      })),
+      who_sent_vibes_to_whom: analytics.vibePairs.map((v) => ({
+        sender: v.senderName,
+        recipient: v.targetName,
+        counts: v.counts,
+        total: v.total,
+        last_sent_at: v.lastSentAt,
+      })),
+      nicknames_unmasked: filteredNicknames.map((n) => ({
+        id: n.id,
+        for_student: studentMap.get(String(n.target_student_id))?.name || `ID #${n.target_student_id}`,
+        nickname: n.nickname,
+        given_by: studentMap.get(String(n.author_student_id))?.name || `ID #${n.author_student_id}`,
+        created_at: n.created_at,
       })),
       who_watched_whom: analytics.watchPairs.map((p) => ({
         viewer: p.viewer.name,
@@ -648,7 +934,7 @@ export default function App() {
           <h1>Chronicle Insights</h1>
           <p className="muted">
             Sign in with your Supabase Admin email &amp; password to unlock full batch analytics,
-            profile stalker graphs, and unmasked confessions.
+            likes &amp; vibes graphs, unmasked nicknames, and confessions.
           </p>
 
           <label className="lbl">
@@ -744,23 +1030,30 @@ export default function App() {
           <small>Avg dwell: {fmtDuration(analytics.avgDwellSec)}</small>
         </div>
         <div className="kpi">
+          <span>Likes &amp; Vibes</span>
+          <strong>
+            {filteredLikes.length.toLocaleString()} ❤️ · {filteredVibes.length.toLocaleString()} ✨
+          </strong>
+          <small>
+            💙 {analytics.globalVibeCounts.heart} · ✨ {analytics.globalVibeCounts.sparkle} · 🚀{' '}
+            {analytics.globalVibeCounts.rocket} · 🍜 {analytics.globalVibeCounts.noodle}
+          </small>
+        </div>
+        <div className="kpi">
+          <span>Nicknames &amp; Confessions</span>
+          <strong>
+            {filteredNicknames.length} 🏷️ · {confessions.length} 🎭
+          </strong>
+          <small>{submissions.length} published works</small>
+        </div>
+        <div className="kpi">
           <span>Active Students</span>
           <strong>
             {analytics.activeStudentCount} / {students.length}
           </strong>
-          <small>{analytics.uniqueDeviceCount} unique devices</small>
-        </div>
-        <div className="kpi">
-          <span>Total Events</span>
-          <strong>{analytics.totalEvents.toLocaleString()}</strong>
-          <small>{analytics.uniqueSessionCount} browser sessions</small>
-        </div>
-        <div className="kpi">
-          <span>Confessions &amp; Works</span>
-          <strong>
-            {confessions.length} / {submissions.length}
-          </strong>
-          <small>{analytics.loginFailedCount} failed logins</small>
+          <small>
+            {analytics.uniqueDeviceCount} devices · {analytics.totalEvents.toLocaleString()} events
+          </small>
         </div>
       </section>
 
@@ -769,6 +1062,8 @@ export default function App() {
         {[
           ['overview', '📊 Overview & Trends'],
           ['profiles', `🔥 Top Profiles (${students.length})`],
+          ['likes_vibes', `❤️ Likes & Vibes (${filteredLikes.length + filteredVibes.length})`],
+          ['nicknames', `🏷️ Nicknames Unmasked (${filteredNicknames.length})`],
           ['pairs', `👀 Who Watched Whom (${analytics.watchPairs.length})`],
           ['confessions', `🎭 Confessions Unmasked (${confessions.length})`],
           ['content', '🔍 Searches & Security'],
@@ -943,12 +1238,13 @@ export default function App() {
                 <tr>
                   <th>#</th>
                   <th>Student</th>
-                  <th>Total Views</th>
-                  <th>Unique Viewers</th>
-                  <th>Guest vs Member</th>
-                  <th>Avg / Total Dwell</th>
+                  <th>Views</th>
+                  <th>Unique</th>
+                  <th>Likes ❤️</th>
+                  <th>Vibes ✨</th>
+                  <th>Nicknames</th>
+                  <th>Avg Dwell</th>
                   <th>Top Admirer</th>
-                  <th>Last Viewed</th>
                 </tr>
               </thead>
               <tbody>
@@ -975,13 +1271,18 @@ export default function App() {
                     </td>
                     <td>{row.uniqueViewerCount}</td>
                     <td>
+                      <strong className="num-heart">{row.likesCount}</strong>
+                    </td>
+                    <td
+                      title={`💙 ${row.vibeCounts.heart} · ✨ ${row.vibeCounts.sparkle} · 🚀 ${row.vibeCounts.rocket} · 🍜 ${row.vibeCounts.noodle}`}
+                    >
+                      <strong>{row.totalVibesCount}</strong>{' '}
                       <small>
-                        {row.loggedInViews} member / {row.guestViews} guest
+                        (💙{row.vibeCounts.heart} ✨{row.vibeCounts.sparkle} 🚀{row.vibeCounts.rocket} 🍜{row.vibeCounts.noodle})
                       </small>
                     </td>
-                    <td>
-                      {fmtDuration(row.avgDwellSec)} / <small>{fmtDuration(row.totalDwellSec)}</small>
-                    </td>
+                    <td>{row.nicknamesCount}</td>
+                    <td>{fmtDuration(row.avgDwellSec)}</td>
                     <td>
                       {row.topAdmirer ? (
                         <span className="pill">
@@ -991,9 +1292,6 @@ export default function App() {
                         <small>—</small>
                       )}
                     </td>
-                    <td>
-                      <small>{fmtRelative(row.lastViewedAt)}</small>
-                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -1002,7 +1300,347 @@ export default function App() {
         </div>
       )}
 
-      {/* TAB 3: WHO WATCHED WHOM */}
+      {/* TAB 3: LIKES & VIBES (WHO LIKED WHOM & WHO SENT WHICH VIBES) */}
+      {tab === 'likes_vibes' && (
+        <div className="panel">
+          <div className="panel-head">
+            <h3>Profile Likes &amp; Yearbook Vibes</h3>
+            <div className="seg">
+              <button
+                type="button"
+                className={lvSubTab === 'likes' ? 'on' : ''}
+                onClick={() => setLvSubTab('likes')}
+              >
+                ❤️ Who Liked Whom ({filteredLikes.length})
+              </button>
+              <button
+                type="button"
+                className={lvSubTab === 'vibes' ? 'on' : ''}
+                onClick={() => setLvSubTab('vibes')}
+              >
+                ✨ Vibes Sent ({filteredVibes.length})
+              </button>
+            </div>
+          </div>
+
+          {lvSubTab === 'likes' ? (
+            <>
+              <div className="toolbar">
+                <select
+                  className="input"
+                  value={likeActorFilter}
+                  onChange={(e) => setLikeActorFilter(e.target.value)}
+                >
+                  <option value="all">All Likers (Who liked)</option>
+                  {students.map((s) => (
+                    <option key={s.id} value={String(s.id)}>
+                      Liker: {s.name}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  className="input"
+                  value={likeTargetFilter}
+                  onChange={(e) => setLikeTargetFilter(e.target.value)}
+                >
+                  <option value="all">All Liked Profiles (Whose profile)</option>
+                  {students.map((s) => (
+                    <option key={s.id} value={String(s.id)}>
+                      Profile: {s.name}
+                    </option>
+                  ))}
+                </select>
+
+                <label className="chk">
+                  <input
+                    type="checkbox"
+                    checked={mutualLikesOnly}
+                    onChange={(e) => setMutualLikesOnly(e.target.checked)}
+                  />
+                  Mutual Likes Only (A ❤️ B)
+                </label>
+              </div>
+
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Who Liked (Liker)</th>
+                      <th></th>
+                      <th>Liked Profile (Recipient)</th>
+                      <th>Match</th>
+                      <th>Liked At</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleLikePairs.map((item) => (
+                      <tr key={item.id}>
+                        <td>
+                          <div
+                            className={`cell-user ${item.liker ? 'clickable' : ''}`}
+                            onClick={() => item.liker && setSelectedStudentId(item.liker.id)}
+                          >
+                            <Avatar student={item.liker} />
+                            <div>
+                              <strong>{item.likerName}</strong>
+                              <small>{item.liker?.house || ''}</small>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="arrow-cell">{item.isMutual ? '💞' : '❤️→'}</td>
+                        <td>
+                          <div
+                            className={`cell-user ${item.target ? 'clickable' : ''}`}
+                            onClick={() => item.target && setSelectedStudentId(item.target.id)}
+                          >
+                            <Avatar student={item.target} />
+                            <div>
+                              <strong>{item.targetName}</strong>
+                              <small>{item.target?.house || ''}</small>
+                            </div>
+                          </div>
+                        </td>
+                        <td>
+                          {item.isMutual ? (
+                            <span className="tag-mutual">Mutual Like</span>
+                          ) : (
+                            <small>One-way</small>
+                          )}
+                        </td>
+                        <td>
+                          <small>
+                            {fmtDateTime(item.createdAt)} ({fmtRelative(item.createdAt)})
+                          </small>
+                        </td>
+                      </tr>
+                    ))}
+                    {visibleLikePairs.length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="empty">
+                          No matching profile likes found.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="toolbar">
+                <select
+                  className="input"
+                  value={vibeSenderFilter}
+                  onChange={(e) => setVibeSenderFilter(e.target.value)}
+                >
+                  <option value="all">All Senders (Who sent vibes)</option>
+                  <option value="guest">Guest / Not Logged In</option>
+                  {students.map((s) => (
+                    <option key={s.id} value={String(s.id)}>
+                      Sender: {s.name}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  className="input"
+                  value={vibeRecipientFilter}
+                  onChange={(e) => setVibeRecipientFilter(e.target.value)}
+                >
+                  <option value="all">All Recipients (To whom)</option>
+                  {students.map((s) => (
+                    <option key={s.id} value={String(s.id)}>
+                      Recipient: {s.name}
+                    </option>
+                  ))}
+                </select>
+
+                <div className="seg">
+                  {[
+                    ['all', 'All'],
+                    ['heart', '💙'],
+                    ['sparkle', '✨'],
+                    ['rocket', '🚀'],
+                    ['noodle', '🍜'],
+                  ].map(([val, lbl]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={vibeTypeFilter === val ? 'on' : ''}
+                      onClick={() => setVibeTypeFilter(val)}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Sender (Who Sent)</th>
+                      <th></th>
+                      <th>Recipient (To Whom)</th>
+                      <th>Vibes Breakdown</th>
+                      <th>Total Sent</th>
+                      <th>Last Sent</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleVibePairs.map((item) => (
+                      <tr key={item.key}>
+                        <td>
+                          <div
+                            className={`cell-user ${item.sender ? 'clickable' : ''}`}
+                            onClick={() => item.sender && setSelectedStudentId(item.sender.id)}
+                          >
+                            <Avatar student={item.sender} />
+                            <div>
+                              <strong>{item.senderName}</strong>
+                              <small>{item.sender?.house || ''}</small>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="arrow-cell">→</td>
+                        <td>
+                          <div
+                            className={`cell-user ${item.target ? 'clickable' : ''}`}
+                            onClick={() => item.target && setSelectedStudentId(item.target.id)}
+                          >
+                            <Avatar student={item.target} />
+                            <div>
+                              <strong>{item.targetName}</strong>
+                              <small>{item.target?.house || ''}</small>
+                            </div>
+                          </div>
+                        </td>
+                        <td>
+                          <div className="vibe-pills">
+                            {Object.entries(VIBE_META).map(([k, meta]) => {
+                              const cnt = item.counts[k] || 0;
+                              if (cnt === 0) return null;
+                              return (
+                                <span key={k} className="vibe-chip" title={meta.label}>
+                                  {meta.emoji} <b>{cnt}</b>
+                                </span>
+                              );
+                            })}
+                          </div>
+                        </td>
+                        <td>
+                          <strong className="num-hi">{item.total}×</strong>
+                        </td>
+                        <td>
+                          <small>{fmtDateTime(item.lastSentAt)}</small>
+                        </td>
+                      </tr>
+                    ))}
+                    {visibleVibePairs.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="empty">
+                          No matching vibes found.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* TAB 4: NICKNAMES UNMASKED */}
+      {tab === 'nicknames' && (
+        <div className="panel">
+          <div className="panel-head">
+            <h3>Anonymous Nicknames — Sender Revealed</h3>
+            <span className="hint">
+              Senders are hidden on profile pages and visible only to you here
+            </span>
+          </div>
+
+          <div className="toolbar">
+            <input
+              type="search"
+              className="input"
+              placeholder="Search nickname, recipient, or sender…"
+              value={nickSearch}
+              onChange={(e) => setNickSearch(e.target.value)}
+            />
+          </div>
+
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Nickname</th>
+                  <th>Given To (Recipient)</th>
+                  <th>Given By (Unmasked Author)</th>
+                  <th>Posted At</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleNicknames.map((n) => (
+                  <tr key={n.id}>
+                    <td>
+                      <span className="nick-pill">🏷️ {n.nickname}</span>
+                    </td>
+                    <td>
+                      <div
+                        className={`cell-user ${n.target ? 'clickable' : ''}`}
+                        onClick={() => n.target && setSelectedStudentId(n.target.id)}
+                      >
+                        <Avatar student={n.target} />
+                        <div>
+                          <strong>{n.targetName}</strong>
+                          <small>{n.target?.house || ''}</small>
+                        </div>
+                      </div>
+                    </td>
+                    <td>
+                      <div
+                        className={`cell-user ${n.author ? 'clickable' : ''}`}
+                        onClick={() => n.author && setSelectedStudentId(n.author.id)}
+                      >
+                        <Avatar student={n.author} />
+                        <div>
+                          <strong>{n.authorName}</strong>
+                          <small>{n.author?.house || ''}</small>
+                        </div>
+                      </div>
+                    </td>
+                    <td>
+                      <small>{fmtDateTime(n.created_at)}</small>
+                    </td>
+                    <td>
+                      <button
+                        type="button"
+                        className="btn danger small"
+                        onClick={() => handleDeleteNickname(n.id)}
+                      >
+                        Delete
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {visibleNicknames.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="empty">
+                      No nicknames found.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: WHO WATCHED WHOM */}
       {tab === 'pairs' && (
         <div className="panel">
           <div className="toolbar">
@@ -1118,7 +1756,7 @@ export default function App() {
         </div>
       )}
 
-      {/* TAB 4: CONFESSIONS UNMASKED */}
+      {/* TAB 6: CONFESSIONS UNMASKED */}
       {tab === 'confessions' && (
         <div className="panel">
           <div className="panel-head">
@@ -1171,7 +1809,7 @@ export default function App() {
         </div>
       )}
 
-      {/* TAB 5: SEARCHES, CONTENT & SECURITY */}
+      {/* TAB 7: SEARCHES, CONTENT & SECURITY */}
       {tab === 'content' && (
         <div className="grid-2">
           <div className="panel">
@@ -1269,7 +1907,7 @@ export default function App() {
         </div>
       )}
 
-      {/* TAB 6: LIVE RAW EVENT STREAM */}
+      {/* TAB 8: LIVE RAW EVENT STREAM */}
       {tab === 'stream' && (
         <div className="panel">
           <div className="toolbar">
@@ -1282,6 +1920,10 @@ export default function App() {
               {[
                 'profile_view',
                 'profile_dwell',
+                'profile_like',
+                'profile_unlike',
+                'vibe_sent',
+                'nickname_added',
                 'login_success',
                 'login_failed',
                 'search_query',
@@ -1330,6 +1972,14 @@ export default function App() {
                       {ev?.meta?.duration_sec && (
                         <span className="pill">{fmtDuration(ev.meta.duration_sec)}</span>
                       )}
+                      {ev?.meta?.vibe_key && (
+                        <span className="pill">
+                          {VIBE_META[ev.meta.vibe_key]?.emoji || ''} {ev.meta.vibe_key}
+                        </span>
+                      )}
+                      {ev?.meta?.nickname && (
+                        <span className="pill">🏷️ {ev.meta.nickname}</span>
+                      )}
                       {ev?.meta?.query && <span className="pill">“{ev.meta.query}”</span>}
                       <small className="ml-auto">{fmtDateTime(ev.created_at)}</small>
                     </div>
@@ -1362,7 +2012,7 @@ export default function App() {
               </button>
             </div>
 
-            <div className="mini-kpis" style={{ marginBottom: 16 }}>
+            <div className="mini-kpis-6" style={{ marginBottom: 16 }}>
               <div className="mk">
                 <small>Profile Views</small>
                 <b>{selectedDossier.totalViews}</b>
@@ -1376,11 +2026,147 @@ export default function App() {
                 <b>{fmtDuration(selectedDossier.avgDwellSec)}</b>
               </div>
               <div className="mk">
-                <small>Profiles Watched</small>
-                <b>{selectedDossier.watchedOthers.length}</b>
+                <small>Likes ❤️</small>
+                <b>{selectedDossier.likesCount}</b>
+              </div>
+              <div className="mk">
+                <small>Vibes ✨</small>
+                <b>{selectedDossier.totalVibesCount}</b>
+              </div>
+              <div className="mk">
+                <small>Nicknames 🏷️</small>
+                <b>{selectedDossier.nicknamesCount}</b>
               </div>
             </div>
 
+            {/* Likes Received & Given */}
+            <div className="grid-2" style={{ marginBottom: 16 }}>
+              <div>
+                <h4>Who Liked {selectedDossier.student.name.split(' ')[0]}’s Profile</h4>
+                <div className="list">
+                  {selectedDossier.likedBy.map((l) => (
+                    <div className="list-row" key={l.id}>
+                      <Avatar student={l.liker} size={28} />
+                      <span className="grow">{l.likerName}</span>
+                      {l.isMutual && <span className="tag-mutual">Mutual</span>}
+                      <small>{fmtRelative(l.createdAt)}</small>
+                    </div>
+                  ))}
+                  {selectedDossier.likedBy.length === 0 && <p className="empty">No likes yet.</p>}
+                </div>
+              </div>
+
+              <div>
+                <h4>Profiles {selectedDossier.student.name.split(' ')[0]} Liked</h4>
+                <div className="list">
+                  {selectedDossier.likedOthers.map((l) => (
+                    <div className="list-row" key={l.id}>
+                      <Avatar student={l.target} size={28} />
+                      <span className="grow">{l.targetName}</span>
+                      {l.isMutual && <span className="tag-mutual">Mutual</span>}
+                      <small>{fmtRelative(l.createdAt)}</small>
+                    </div>
+                  ))}
+                  {selectedDossier.likedOthers.length === 0 && (
+                    <p className="empty">Has not liked any profiles yet.</p>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Vibes Received & Sent */}
+            <div className="grid-2" style={{ marginBottom: 16 }}>
+              <div>
+                <h4>Vibes Received by {selectedDossier.student.name.split(' ')[0]}</h4>
+                <div className="list">
+                  {selectedDossier.vibesReceived.map((v) => (
+                    <div className="list-row" key={v.key}>
+                      <Avatar student={v.sender} size={28} />
+                      <span className="grow">{v.senderName}</span>
+                      <div className="vibe-pills">
+                        {Object.entries(VIBE_META).map(([k, meta]) => {
+                          const cnt = v.counts[k] || 0;
+                          if (!cnt) return null;
+                          return (
+                            <span key={k} className="vibe-chip">
+                              {meta.emoji} {cnt}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                  {selectedDossier.vibesReceived.length === 0 && (
+                    <p className="empty">No vibes received yet.</p>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <h4>Vibes {selectedDossier.student.name.split(' ')[0]} Sent</h4>
+                <div className="list">
+                  {selectedDossier.vibesSent.map((v) => (
+                    <div className="list-row" key={v.key}>
+                      <Avatar student={v.target} size={28} />
+                      <span className="grow">{v.targetName}</span>
+                      <div className="vibe-pills">
+                        {Object.entries(VIBE_META).map(([k, meta]) => {
+                          const cnt = v.counts[k] || 0;
+                          if (!cnt) return null;
+                          return (
+                            <span key={k} className="vibe-chip">
+                              {meta.emoji} {cnt}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                  {selectedDossier.vibesSent.length === 0 && (
+                    <p className="empty">Has not sent any vibes yet.</p>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Nicknames Received & Given */}
+            <div className="grid-2" style={{ marginBottom: 16 }}>
+              <div>
+                <h4>Nicknames Given to {selectedDossier.student.name.split(' ')[0]}</h4>
+                <div className="list">
+                  {selectedDossier.nicknamesReceived.map((n) => (
+                    <div className="list-row" key={n.id}>
+                      <span className="nick-pill">🏷️ {n.nickname}</span>
+                      <span className="grow">
+                        <small>by {n.authorName}</small>
+                      </span>
+                    </div>
+                  ))}
+                  {selectedDossier.nicknamesReceived.length === 0 && (
+                    <p className="empty">No nicknames yet.</p>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <h4>Nicknames {selectedDossier.student.name.split(' ')[0]} Gave</h4>
+                <div className="list">
+                  {selectedDossier.nicknamesGiven.map((n) => (
+                    <div className="list-row" key={n.id}>
+                      <span className="nick-pill">🏷️ {n.nickname}</span>
+                      <span className="grow">
+                        <small>to {n.targetName}</small>
+                      </span>
+                    </div>
+                  ))}
+                  {selectedDossier.nicknamesGiven.length === 0 && (
+                    <p className="empty">Has not given any nicknames.</p>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Views Received & Watched */}
             <div className="grid-2">
               <div>
                 <h4>Who Watched {selectedDossier.student.name.split(' ')[0]}’s Profile</h4>
